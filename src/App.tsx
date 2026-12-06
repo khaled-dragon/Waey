@@ -63,7 +63,6 @@ function MainOverlay() {
       .then((context) => {
         if (context) {
           recordUiContext(context);
-          setCaptureError(null);
         }
 
         return context;
@@ -79,7 +78,7 @@ function MainOverlay() {
     }
 
     return capturePromise;
-  }, [recordUiContext, setCaptureError]);
+  }, [recordUiContext]);
 
   useEffect(() => {
     const savedProviderId = settings.selectedProviderId;
@@ -198,6 +197,14 @@ function MainOverlay() {
     }
 
     if (freshContext) {
+      if (freshContext.diagnostics.status !== "complete" && freshContext.elements.length === 0) {
+        const reason = freshContext.diagnostics.warnings.join(" ");
+        setCaptureError(isRtl
+          ? `لم يتمكن Waey من قراءة عناصر UIA لهذه الرسالة؛ المتاح فقط معلومات النافذة. ${reason}`
+          : `Waey could not read UIA controls for this message; only window information is available. ${reason}`);
+      } else {
+        setCaptureError(null);
+      }
       return [freshContext];
     }
 

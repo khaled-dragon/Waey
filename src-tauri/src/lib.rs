@@ -133,7 +133,6 @@ fn capture_current_ui_context(
     }
 
     let target_window_handle = screen_context_target_handle(&app);
-    let current_cursor = screen_intelligence::capture_cursor_position();
     let context_cache = app
         .state::<screen_intelligence::ScreenContextCache>()
         .inner()
@@ -142,17 +141,17 @@ fn capture_current_ui_context(
     // prefetch cache: the user's one-time permission applies only to this
     // exact request. Guide confirmations also require a new observation.
     let may_reuse_prefetch = !allow_clipboard_selection && !force_fresh;
-    let context_result = context_cache.capture_or_reuse(
-        target_window_handle,
-        current_cursor,
-        may_reuse_prefetch,
-        || capture_ui_context(None, allow_clipboard_selection, target_window_handle),
-    );
+    let context_result =
+        context_cache.capture_or_reuse(target_window_handle, may_reuse_prefetch, || {
+            capture_ui_context(None, allow_clipboard_selection, target_window_handle)
+        });
     if let Err(error) = &context_result {
         logger::warn(format!(
             "screen context capture failed for target {:?}: {error}",
             target_window_handle
         ));
+    } else if let Ok(Some(snapshot)) = &context_result {
+        log_screen_context_diagnostics("prompt", snapshot);
     }
     context_result
 }
@@ -511,16 +510,30 @@ fn prefetch_screen_context(app: &AppHandle) {
                     "screen context prefetch failed for target {:?}: {error}",
                     target_window_handle
                 ));
+            } else if let Ok(Some(snapshot)) = &result {
+                log_screen_context_diagnostics("prefetch", snapshot);
             }
-            prefetch_cache.finish_capture(target_window_handle, &result);
+            prefetch_cache.finish_prefetch(target_window_handle, &result);
         });
 
     if let Err(error) = spawn_result {
         let failure: Result<Option<UiContextSnapshot>, String> =
             Err(format!("Unable to start screen context prefetch: {error}"));
-        context_cache.finish_capture(target_window_handle, &failure);
+        context_cache.finish_prefetch(target_window_handle, &failure);
         logger::warn(format!("failed to spawn screen context prefetch: {error}"));
     }
+}
+
+fn log_screen_context_diagnostics(source: &str, snapshot: &UiContextSnapshot) {
+    let diagnostics = &snapshot.diagnostics;
+    logger::info(format!(
+        "screen context {source}: collector={:?}, status={:?}, elements={}, elapsed={}ms, truncated={}",
+        diagnostics.collector,
+        diagnostics.status,
+        diagnostics.element_count,
+        diagnostics.elapsed_ms,
+        diagnostics.truncated,
+    ));
 }
 
 fn show_region_selector(app: &AppHandle) -> Result<(), String> {

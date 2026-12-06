@@ -522,7 +522,7 @@ fn format_ui_context(context: &UiContextSnapshot, guide_mode: bool) -> Option<St
     }
 
     let mut lines = vec![
-        "CURRENT SCREEN FACTS (captured for this request; use these facts directly before inferring):".to_string(),
+        "CURRENT SCREEN FACTS (captured when Waey opened or for this request; use these facts directly before inferring, but allow for screen changes):".to_string(),
         format!(
             "- Collection: status={:?}, elements={}, elapsed={}ms, truncated={}",
             context.diagnostics.status,

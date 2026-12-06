@@ -11,8 +11,9 @@ use super::{
 };
 use std::collections::VecDeque;
 use std::sync::{
+    atomic::{AtomicU8, Ordering},
     mpsc::{self, Receiver, SyncSender, TrySendError},
-    Mutex, OnceLock,
+    Arc, Mutex, OnceLock,
 };
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -83,7 +84,33 @@ enum WorkerRequest {
 struct CaptureRequest {
     region: Option<UiContextRect>,
     target_window_handle: Option<isize>,
+    stage: Arc<AtomicU8>,
     response: mpsc::Sender<Result<ScreenContextSnapshot, String>>,
+}
+
+#[repr(u8)]
+enum CaptureStage {
+    Queued,
+    ActiveWindow,
+    FocusedElement,
+    PointedElement,
+    SelectedText,
+    ControlTree,
+    VisibleWindows,
+    Complete,
+}
+
+fn capture_stage_name(stage: u8) -> &'static str {
+    match stage {
+        x if x == CaptureStage::ActiveWindow as u8 => "active window",
+        x if x == CaptureStage::FocusedElement as u8 => "focused element",
+        x if x == CaptureStage::PointedElement as u8 => "pointed element",
+        x if x == CaptureStage::SelectedText as u8 => "selected text",
+        x if x == CaptureStage::ControlTree as u8 => "control tree",
+        x if x == CaptureStage::VisibleWindows as u8 => "visible windows",
+        x if x == CaptureStage::Complete as u8 => "completed capture",
+        _ => "worker queue",
+    }
 }
 
 struct InvokeRequest {
@@ -109,9 +136,11 @@ pub fn capture(
 ) -> Result<ScreenContextSnapshot, String> {
     let sender = worker_sender()?;
     let (response_sender, response_receiver) = mpsc::channel();
+    let stage = Arc::new(AtomicU8::new(CaptureStage::Queued as u8));
     let request = CaptureRequest {
         region,
         target_window_handle,
+        stage: stage.clone(),
         response: response_sender,
     };
 
@@ -133,8 +162,9 @@ pub fn capture(
             // returns. The next capture gets a clean STA and never waits behind it.
             reset_worker();
             Err(format!(
-                "Native UI Automation timed out after {} ms.",
-                REQUEST_TIMEOUT.as_millis()
+                "Native UI Automation timed out after {} ms while reading the {}.",
+                REQUEST_TIMEOUT.as_millis(),
+                capture_stage_name(stage.load(Ordering::Relaxed))
             ))
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -263,7 +293,8 @@ fn run_worker(receiver: Receiver<WorkerRequest>, ready: SyncSender<Result<(), St
     while let Ok(request) = receiver.recv() {
         match request {
             WorkerRequest::Capture(request) => {
-                let result = collector.capture(request.region, request.target_window_handle);
+                let result =
+                    collector.capture(request.region, request.target_window_handle, &request.stage);
                 let _ = request.response.send(result);
             }
             WorkerRequest::Invoke(request) => {
@@ -337,6 +368,7 @@ impl NativeCollector {
         &self,
         region: Option<UiContextRect>,
         target_window_handle: Option<isize>,
+        stage: &AtomicU8,
     ) -> Result<ScreenContextSnapshot, String> {
         let started_at = Instant::now();
         let cursor = capture_cursor_position();
@@ -344,7 +376,10 @@ impl NativeCollector {
             .filter(|handle| *handle != 0)
             .map(hwnd_from_raw_handle)
             .unwrap_or_else(|| unsafe { GetForegroundWindow() });
+        let target_is_foreground = unsafe { GetForegroundWindow().0 == target_handle.0 };
+        let target_cursor = if target_is_foreground { cursor } else { None };
 
+        stage.store(CaptureStage::ActiveWindow as u8, Ordering::Relaxed);
         let active_window = unsafe {
             self.automation
                 .ElementFromHandleBuildCache(target_handle, &self.cache_request)
@@ -353,13 +388,17 @@ impl NativeCollector {
                 })?
         };
         let active_process_id = cached_process_id(&active_window);
-        let focused_element = unsafe {
-            self.automation
-                .GetFocusedElementBuildCache(&self.cache_request)
-                .ok()
-        }
-        .filter(|element| same_process(cached_process_id(element), active_process_id));
-        let pointed_element = cursor
+        stage.store(CaptureStage::FocusedElement as u8, Ordering::Relaxed);
+        let focused_element = target_is_foreground
+            .then(|| unsafe {
+                self.automation
+                    .GetFocusedElementBuildCache(&self.cache_request)
+                    .ok()
+            })
+            .flatten()
+            .filter(|element| same_process(cached_process_id(element), active_process_id));
+        stage.store(CaptureStage::PointedElement as u8, Ordering::Relaxed);
+        let pointed_element = target_cursor
             .as_ref()
             .and_then(|point| unsafe {
                 self.automation
@@ -374,19 +413,21 @@ impl NativeCollector {
             })
             .filter(|element| same_process(cached_process_id(element), active_process_id));
 
-        let active_summary = self.element_summary(&active_window, cursor.clone(), 0, false);
+        let active_summary = self.element_summary(&active_window, target_cursor.clone(), 0, false);
         let focused_summary = focused_element
             .as_ref()
-            .and_then(|element| self.element_summary(element, cursor.clone(), 0, true));
+            .and_then(|element| self.element_summary(element, target_cursor.clone(), 0, true));
         let pointed_summary = pointed_element
             .as_ref()
-            .and_then(|element| self.element_summary(element, cursor.clone(), 0, false));
+            .and_then(|element| self.element_summary(element, target_cursor.clone(), 0, false));
+        stage.store(CaptureStage::SelectedText as u8, Ordering::Relaxed);
         let selected_text = focused_element
             .as_ref()
             .and_then(selected_text_from_element);
 
+        stage.store(CaptureStage::ControlTree as u8, Ordering::Relaxed);
         let (mut elements, elements_truncated) =
-            self.window_elements(&active_window, cursor.clone())?;
+            self.window_elements(&active_window, target_cursor.clone())?;
         if let Some(active) = active_summary {
             elements.insert(0, active);
         }
@@ -397,6 +438,10 @@ impl NativeCollector {
             insert_unique_element(&mut elements, pointed);
         }
 
+        stage.store(CaptureStage::VisibleWindows as u8, Ordering::Relaxed);
+        let visible_windows = self.visible_windows().unwrap_or_default();
+        stage.store(CaptureStage::Complete as u8, Ordering::Relaxed);
+
         Ok(ScreenContextSnapshot {
             schema_version: super::SCREEN_CONTEXT_SCHEMA_VERSION,
             platform: "windows".to_string(),
@@ -406,14 +451,14 @@ impl NativeCollector {
             selected_text_source: selected_text.map(|_| "uia".to_string()),
             captured_at: timestamp_millis(),
             region,
-            cursor,
+            cursor: target_cursor,
             active_window_bounds: cached_rect(&active_window),
             focused_element: focused_summary,
             pointed_element: pointed_summary,
             // A desktop-wide window listing is useful enrichment, but an
             // inaccessible third-party window must not invalidate a readable
             // active-window snapshot.
-            visible_windows: self.visible_windows().unwrap_or_default(),
+            visible_windows,
             elements,
             diagnostics: super::ScreenContextDiagnostics {
                 collector: ScreenContextCollector::NativeUia,
