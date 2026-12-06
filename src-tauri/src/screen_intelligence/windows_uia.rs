@@ -50,7 +50,9 @@ pub fn capture_windows_ui_context(
     allow_clipboard_selection: bool,
     target_window_handle: Option<isize>,
 ) -> Result<Option<ScreenContextSnapshot>, String> {
-    if !cfg!(target_os = "windows") {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (region, allow_clipboard_selection, target_window_handle);
         return Ok(None);
     }
 
