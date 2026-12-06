@@ -26,7 +26,8 @@ jobs:
 
       - run: npm install
 
-      - uses: dtolnay/rust-toolchain@stable
+      # screenshots 0.8.10 depends on pre-1.100 never-type inference on Linux.
+      - uses: dtolnay/rust-toolchain@1.99.1
 
       - name: Build check
         env:
@@ -46,7 +47,7 @@ jobs:
 
       - run: npm ci
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.99.1
 
       - run: npm run build
 

@@ -34,7 +34,8 @@ jobs:
 
       - run: npm install
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Keep release builds aligned with build.yml until screenshots is replaced.
+      - uses: dtolnay/rust-toolchain@1.99.1
 
       - name: Build Tauri
         uses: tauri-apps/tauri-action@v0
